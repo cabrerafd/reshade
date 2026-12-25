@@ -446,7 +446,34 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateDescriptorHeap(const D3D12_DESCRIPT
 		this, pDescriptorHeapDesc, reshade::log::iid_to_string(riid).c_str(), ppvHeap);
 #endif
 
-	const HRESULT hr = _orig->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
+	HRESULT hr = E_FAIL;
+
+#if RESHADE_ADDON >= 2
+	if (pDescriptorHeapDesc != nullptr && ppvHeap != nullptr &&
+		pDescriptorHeapDesc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+		(pDescriptorHeapDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0)
+	{
+		D3D12_DESCRIPTOR_HEAP_DESC desc = *pDescriptorHeapDesc;
+		desc.NumDescriptors += reshade::d3d12::app_heap_reserve;
+
+		hr = _orig->CreateDescriptorHeap(&desc, riid, ppvHeap);
+		if (SUCCEEDED(hr))
+		{
+			const UINT first_reserved = pDescriptorHeapDesc->NumDescriptors;
+			static_cast<ID3D12DescriptorHeap *>(*ppvHeap)->SetPrivateData(reshade::d3d12::app_heap_reserve_guid, sizeof(first_reserved), &first_reserved);
+
+			reshade::log::message(reshade::log::level::info, "Reserved %u extra descriptors in an application heap of %u descriptors.", reshade::d3d12::app_heap_reserve, first_reserved);
+		}
+		else
+		{
+			reshade::log::message(reshade::log::level::warning, "Failed to reserve extra descriptors in an application heap of %u descriptors.", pDescriptorHeapDesc->NumDescriptors);
+		}
+	}
+
+	if (FAILED(hr))
+#endif
+		hr = _orig->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
+
 	if (SUCCEEDED(hr))
 	{
 		assert(pDescriptorHeapDesc != nullptr);

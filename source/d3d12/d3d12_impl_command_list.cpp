@@ -9,6 +9,7 @@
 #include "dll_log.hpp"
 #include <cstring> // std::strlen, std::strncpy
 #include <algorithm> // std::copy_n, std::fill, std::max, std::min
+#include <atomic>
 
 void encode_pix3blob(UINT64(&pix3blob)[64], const char *label, const float color[4])
 {
@@ -394,11 +395,50 @@ void reshade::d3d12::command_list_impl::push_descriptors(api::shader_stage stage
 		return;
 	}
 
+	// Find the resource heap the application has bound, if it has descriptors reserved for us
+	ID3D12DescriptorHeap *app_view_heap = nullptr;
+	UINT app_first_reserved = 0;
+#if RESHADE_ADDON >= 2
+	for (ID3D12DescriptorHeap *const heap : _previous_descriptor_heaps)
+	{
+		UINT data_size = sizeof(app_first_reserved);
+		if (heap != nullptr && SUCCEEDED(heap->GetPrivateData(app_heap_reserve_guid, &data_size, &app_first_reserved)))
+		{
+			app_view_heap = heap;
+			break;
+		}
+	}
+#endif
+
 	D3D12_CPU_DESCRIPTOR_HANDLE base_handle;
 	D3D12_GPU_DESCRIPTOR_HANDLE base_handle_gpu;
-	if (update.type != api::descriptor_type::sampler ?
-			!_device->_gpu_view_heap.allocate_transient(update.binding + update.count, base_handle, base_handle_gpu) :
-			!_device->_gpu_sampler_heap.allocate_transient(update.binding + update.count, base_handle, base_handle_gpu))
+	bool allocated = false;
+
+	if (update.type == api::descriptor_type::sampler)
+	{
+		allocated = _device->_gpu_sampler_heap.allocate_transient(update.binding + update.count, base_handle, base_handle_gpu);
+	}
+	else if (app_view_heap == nullptr)
+	{
+		allocated = _device->_gpu_view_heap.allocate_transient(update.binding + update.count, base_handle, base_handle_gpu);
+	}
+	else if (update.binding + update.count <= app_heap_reserve)
+	{
+		// Ring buffer in the reserved range, allocations cannot wrap around its end
+		static std::atomic<uint32_t> s_next = 0;
+		const uint32_t size = update.binding + update.count;
+		uint32_t index;
+		do
+			index = s_next.fetch_add(size) % app_heap_reserve;
+		while (index + size > app_heap_reserve);
+
+		base_handle = _device->offset_descriptor_handle(app_view_heap->GetCPUDescriptorHandleForHeapStart(), app_first_reserved + index, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		base_handle_gpu = app_view_heap->GetGPUDescriptorHandleForHeapStart();
+		base_handle_gpu.ptr += static_cast<UINT64>(app_first_reserved + index) * _device->_descriptor_handle_size[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+		allocated = true;
+	}
+
+	if (!allocated)
 	{
 		log::message(log::level::error, "Failed to allocate %u transient descriptor handle(s) of type %u!", update.count, static_cast<uint32_t>(update.type));
 		return;
@@ -463,7 +503,7 @@ void reshade::d3d12::command_list_impl::push_descriptors(api::shader_stage stage
 	}
 
 	// Both descriptor heaps are set at once, so the one that was not allocated from above has to exist at this point too (setting it later would change the descriptor heaps and invalidate descriptor tables that were already set)
-	ID3D12DescriptorHeap *const heaps[2] = { _device->_gpu_sampler_heap.get_or_create(), _device->_gpu_view_heap.get_or_create() };
+	ID3D12DescriptorHeap *const heaps[2] = { _device->_gpu_sampler_heap.get_or_create(), app_view_heap != nullptr ? app_view_heap : _device->_gpu_view_heap.get_or_create() };
 	if (_current_descriptor_heaps[0] != heaps[0] ||
 		_current_descriptor_heaps[1] != heaps[1])
 	{
@@ -535,7 +575,8 @@ void reshade::d3d12::command_list_impl::bind_descriptor_tables2(api::shader_stag
 #if RESHADE_ADDON >= 2
 	if ((heaps[0] == _previous_descriptor_heaps[0] || heaps[0] == _previous_descriptor_heaps[1] || heaps[1] == _previous_descriptor_heaps[0] || heaps[1] == _previous_descriptor_heaps[1] || count == 0) &&
 		_previous_descriptor_heaps[0] != nullptr && _previous_descriptor_heaps[1] != nullptr &&
-		_previous_descriptor_heaps[0] != _current_descriptor_heaps[0] && _previous_descriptor_heaps[1] != _current_descriptor_heaps[1])
+		((_previous_descriptor_heaps[0] != _current_descriptor_heaps[0] && _previous_descriptor_heaps[0] != _current_descriptor_heaps[1]) ||
+		(_previous_descriptor_heaps[1] != _current_descriptor_heaps[0] && _previous_descriptor_heaps[1] != _current_descriptor_heaps[1])))
 	{
 		// Attempt to keep combination of descriptor heaps set by the application if one of them is restored
 		// An application may set both descriptor heaps, but then only bind descriptor tables allocated from one of them, causing add-ons to be unable to restore the other descriptor heap

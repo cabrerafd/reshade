@@ -16,6 +16,11 @@ namespace reshade::d3d12
 	class command_list_immediate_impl;
 	class command_queue_impl;
 
+	// Extra descriptors at the end of each shader visible resource heap created by the application, which 'push_descriptors' allocates from, so that it does not have to switch away from that heap
+	constexpr UINT app_heap_reserve = 4096;
+	// Private data on such a heap, holding the index of the first reserved descriptor
+	constexpr GUID app_heap_reserve_guid = { 0x6f1d2c7a, 0x9b4e, 0x4a53, { 0x8e, 0x21, 0x5c, 0x0b, 0x77, 0xd4, 0x1a, 0x93 } };
+
 	class device_impl : public api::api_object_impl<ID3D12Device *, api::device>
 	{
 		friend class command_list_impl;
